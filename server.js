@@ -1235,7 +1235,7 @@ app.post('/api/reservas', requireAuth, (req, res) =>
     if (pacoteId) req.body.preco_custom = null; // sessão de pacote: base do repasse = preço de tabela
     const fidClienteId = await validarResgateFidelidade(cid, req.body, massagem_id, null, 'confirmada');
     const fidResgate = !!fidClienteId;
-    if (fidResgate) req.body.preco_custom = null; // grátis da fidelidade: repasse sobre preço de tabela
+    // grátis da fidelidade: repasse sobre preço de tabela; preco_custom = valor cobrado a mais (ex.: meia hora extra)
     const nova = await qOne(
       'INSERT INTO reservas (data,hora_inicio,hora_fim,quarto_id,profissional_id,massagem_id,aluguel_id,profissional_externo,clinica_id,cliente_nome,cliente_telefone,observacoes,bebida,preco_bebida,multa_valor,recepcionista_id,pagamento,parcelas,maquina_cartao_id,pagamentos_json,preco_custom,tem_brinde,valor_brinde,profissional_id_2) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING id',
       [data, hora_inicio, hora_fim, quarto_id, pid, massagem_id||null, aluguel_id||null,
@@ -1309,7 +1309,6 @@ app.put('/api/reservas/:id', requireAuth, (req, res) =>
     if (pacoteId) req.body.preco_custom = null;
     const fidClienteId = await validarResgateFidelidade(cid, req.body, massagem_id, id, status);
     const fidResgate = !!fidClienteId;
-    if (fidResgate) req.body.preco_custom = null;
     await qRun(
       'UPDATE reservas SET data=$1,hora_inicio=$2,hora_fim=$3,quarto_id=$4,profissional_id=$5,massagem_id=$6,aluguel_id=$7,profissional_externo=$8,cliente_nome=$9,cliente_telefone=$10,status=$11,observacoes=$12,bebida=$13,preco_bebida=$14,recepcionista_id=$15,pagamento=$16,multa_valor=$17,parcelas=$18,maquina_cartao_id=$19,pagamentos_json=$20,preco_custom=$21,tem_brinde=$22,valor_brinde=$23,profissional_id_2=$24 WHERE id=$25 AND clinica_id=$26',
       [data, hora_inicio, hora_fim, quarto_id, pid, massagem_id||null, aluguel_id||null,
@@ -1353,7 +1352,7 @@ app.delete('/api/reservas/:id/excluir', requireAuth, (req, res) =>
 // ─── Dashboard pagamentos ────────────────────────────────────────────────────
 // ── Formas de pagamento: divide cada atendimento entre os métodos lançados (ex.: 200 dinheiro + 200 crédito)
 function dividirPagamentos(r, total) {
-  if (r.fidelidade_resgate) return [{ metodo: 'Fidelidade (grátis)', valor: total }];
+  if (r.fidelidade_resgate && !(total > 0.009)) return [{ metodo: 'Fidelidade (grátis)', valor: total }];
   if (r.pacote_cliente_id)  return [{ metodo: 'Pacote', valor: total }];
   let pags = [];
   try { pags = JSON.parse(r.pagamentos_json || '[]').filter(p => p && p.metodo); } catch (e) {}
@@ -1379,7 +1378,8 @@ async function pagamentosDoPeriodo(cid, whereData, params, soMassagem) {
   return q(`
     SELECT r.id, r.pagamento, r.pagamentos_json, r.pacote_cliente_id, r.fidelidade_resgate,
       COALESCE(p.nome_fantasia, p.nome, r.profissional_externo, '—') AS nome_display,
-      (CASE WHEN r.pacote_cliente_id IS NOT NULL OR r.fidelidade_resgate THEN 0
+      (CASE WHEN r.fidelidade_resgate THEN GREATEST(COALESCE(r.preco_custom, 0), 0)
+            WHEN r.pacote_cliente_id IS NOT NULL THEN 0
             WHEN r.massagem_id IS NOT NULL THEN GREATEST(COALESCE(r.preco_custom, m.preco, 0), 0) ELSE 0 END)::float AS v_mass,
       COALESCE(r.preco_bebida, 0)::float AS v_beb,
       COALESCE(r.multa_valor, 0)::float AS v_multa,
@@ -1458,8 +1458,8 @@ app.get('/api/dashboard/massagista-mensal', requireDashboard, (req, res) =>
           + COALESCE(MAX(duo.qtd_ativas),0)                                              AS atendimentos,
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' THEN
           CASE WHEN r.profissional_id_2 IS NOT NULL
-            THEN ((CASE WHEN r.fidelidade_resgate THEN 0 WHEN r.pacote_cliente_id IS NOT NULL THEN COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) ELSE GREATEST(COALESCE(r.preco_custom,m.preco,0),0) END) + (CASE WHEN r.aluguel_id IS NOT NULL AND COALESCE(r.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(r.preco_bebida,0) END) + COALESCE(r.multa_valor,0) + CASE WHEN COALESCE(r.pagamento,'') != 'Acerto' THEN COALESCE(al.valor,0) ELSE 0 END) / (2.0 + COALESCE(cardinality(r.profissionais_extra),0))
-            ELSE  (CASE WHEN r.fidelidade_resgate THEN 0 WHEN r.pacote_cliente_id IS NOT NULL THEN COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) ELSE GREATEST(COALESCE(r.preco_custom,m.preco,0),0) END) + (CASE WHEN r.aluguel_id IS NOT NULL AND COALESCE(r.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(r.preco_bebida,0) END) + COALESCE(r.multa_valor,0) + CASE WHEN COALESCE(r.pagamento,'') != 'Acerto' THEN COALESCE(al.valor,0) ELSE 0 END
+            THEN ((CASE WHEN r.fidelidade_resgate THEN COALESCE(r.preco_custom,0) WHEN r.pacote_cliente_id IS NOT NULL THEN COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) ELSE GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0) END) + (CASE WHEN r.aluguel_id IS NOT NULL AND COALESCE(r.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(r.preco_bebida,0) END) + COALESCE(r.multa_valor,0) + CASE WHEN COALESCE(r.pagamento,'') != 'Acerto' THEN COALESCE(al.valor,0) ELSE 0 END) / (2.0 + COALESCE(cardinality(r.profissionais_extra),0))
+            ELSE  (CASE WHEN r.fidelidade_resgate THEN COALESCE(r.preco_custom,0) WHEN r.pacote_cliente_id IS NOT NULL THEN COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) ELSE GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0) END) + (CASE WHEN r.aluguel_id IS NOT NULL AND COALESCE(r.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(r.preco_bebida,0) END) + COALESCE(r.multa_valor,0) + CASE WHEN COALESCE(r.pagamento,'') != 'Acerto' THEN COALESCE(al.valor,0) ELSE 0 END
           END
         ELSE 0 END), 0)
           + COALESCE(MAX(duo.total_duo),0)                                               AS total,
@@ -1469,14 +1469,14 @@ app.get('/api/dashboard/massagista-mensal', requireDashboard, (req, res) =>
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' AND r.massagem_id IS NOT NULL THEN COALESCE(r.multa_valor,0) ELSE 0 END), 0) AS total_multas_repasse,
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' AND r.massagem_id IS NOT NULL THEN
           CASE WHEN r.profissional_id_2 IS NOT NULL
-            THEN GREATEST(COALESCE(r.preco_custom,m.preco,0),0) / (2.0 + COALESCE(cardinality(r.profissionais_extra),0))
-            ELSE GREATEST(COALESCE(r.preco_custom,m.preco,0),0)
+            THEN GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0) / (2.0 + COALESCE(cardinality(r.profissionais_extra),0))
+            ELSE GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0)
           END
         ELSE 0 END), 0)
           + COALESCE(MAX(duo.total_massagens_duo),0)                                     AS total_massagens_bruto,
         -- pacote: diferença entre preço de tabela (base do repasse) e a cota efetivamente paga
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' AND r.massagem_id IS NOT NULL AND (r.pacote_cliente_id IS NOT NULL OR r.fidelidade_resgate) THEN
-          (GREATEST(COALESCE(r.preco_custom,m.preco,0),0) - (CASE WHEN r.fidelidade_resgate THEN 0 ELSE COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) END)) * (CASE WHEN r.profissional_id_2 IS NOT NULL THEN 1.0/(2.0 + COALESCE(cardinality(r.profissionais_extra),0)) ELSE 1 END)
+          (GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0) - (CASE WHEN r.fidelidade_resgate THEN COALESCE(r.preco_custom,0) ELSE COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) END)) * (CASE WHEN r.profissional_id_2 IS NOT NULL THEN 1.0/(2.0 + COALESCE(cardinality(r.profissionais_extra),0)) ELSE 1 END)
         ELSE 0 END), 0) + COALESCE(MAX(duo.total_pacote_desc_duo),0)                   AS total_pacote_desc,
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' AND r.aluguel_id IS NOT NULL THEN
           CASE WHEN r.profissional_id_2 IS NOT NULL THEN COALESCE(al.valor,0)/(2.0 + COALESCE(cardinality(r.profissionais_extra),0)) ELSE COALESCE(al.valor,0) END
@@ -1500,13 +1500,13 @@ app.get('/api/dashboard/massagista-mensal', requireDashboard, (req, res) =>
                COUNT(CASE WHEN rd.status = 'confirmada' THEN 1 END)                              AS qtd_confirmadas,
                COUNT(CASE WHEN rd.status = 'concluida'  THEN 1 END)                              AS qtd_concluidas,
                COALESCE(SUM(CASE WHEN rd.status != 'cancelada' THEN
-                 ((CASE WHEN rd.fidelidade_resgate THEN 0 WHEN rd.pacote_cliente_id IS NOT NULL THEN COALESCE(pcd.valor_pago/NULLIF(pcd.qtd_total,0),0) ELSE GREATEST(COALESCE(rd.preco_custom, md.preco, 0),0) END) + (CASE WHEN rd.aluguel_id IS NOT NULL AND COALESCE(rd.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(rd.preco_bebida,0) END) + COALESCE(rd.multa_valor,0) + CASE WHEN COALESCE(rd.pagamento,'') != 'Acerto' THEN COALESCE(ald.valor,0) ELSE 0 END) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
+                 ((CASE WHEN rd.fidelidade_resgate THEN COALESCE(rd.preco_custom,0) WHEN rd.pacote_cliente_id IS NOT NULL THEN COALESCE(pcd.valor_pago/NULLIF(pcd.qtd_total,0),0) ELSE GREATEST(CASE WHEN rd.fidelidade_resgate THEN COALESCE(md.preco,0) ELSE COALESCE(rd.preco_custom,md.preco,0) END,0) END) + (CASE WHEN rd.aluguel_id IS NOT NULL AND COALESCE(rd.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(rd.preco_bebida,0) END) + COALESCE(rd.multa_valor,0) + CASE WHEN COALESCE(rd.pagamento,'') != 'Acerto' THEN COALESCE(ald.valor,0) ELSE 0 END) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
                ELSE 0 END), 0)                                                                   AS total_duo,
                COALESCE(SUM(CASE WHEN rd.status != 'cancelada' AND rd.massagem_id IS NOT NULL THEN
-                 GREATEST(COALESCE(rd.preco_custom, md.preco, 0),0) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
+                 GREATEST(CASE WHEN rd.fidelidade_resgate THEN COALESCE(md.preco,0) ELSE COALESCE(rd.preco_custom,md.preco,0) END,0) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
                ELSE 0 END), 0)                                                                   AS total_massagens_duo,
                COALESCE(SUM(CASE WHEN rd.status != 'cancelada' AND rd.massagem_id IS NOT NULL AND (rd.pacote_cliente_id IS NOT NULL OR rd.fidelidade_resgate) THEN
-                 (GREATEST(COALESCE(rd.preco_custom, md.preco, 0),0) - (CASE WHEN rd.fidelidade_resgate THEN 0 ELSE COALESCE(pcd.valor_pago/NULLIF(pcd.qtd_total,0),0) END)) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
+                 (GREATEST(CASE WHEN rd.fidelidade_resgate THEN COALESCE(md.preco,0) ELSE COALESCE(rd.preco_custom,md.preco,0) END,0) - (CASE WHEN rd.fidelidade_resgate THEN COALESCE(rd.preco_custom,0) ELSE COALESCE(pcd.valor_pago/NULLIF(pcd.qtd_total,0),0) END)) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
                ELSE 0 END), 0)                                                                   AS total_pacote_desc_duo,
                COALESCE(SUM(CASE WHEN rd.status!='cancelada' AND rd.aluguel_id IS NOT NULL THEN COALESCE(ald.valor,0)/(2.0 + COALESCE(cardinality(rd.profissionais_extra),0)) ELSE 0 END),0) AS total_alugueis_duo,
                COALESCE(SUM(CASE WHEN rd.status!='cancelada' AND rd.aluguel_id IS NOT NULL AND rd.pagamento='Acerto' THEN (COALESCE(ald.valor,0) + COALESCE(rd.preco_bebida,0))/(2.0 + COALESCE(cardinality(rd.profissionais_extra),0)) ELSE 0 END),0) AS total_alugueis_acerto_duo
@@ -1561,8 +1561,8 @@ app.get('/api/dashboard/massagista-diario', requireDashDiario, (req, res) =>
         -- Total exibição: regular=preço cheio, duo=price/2 por massagista
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' THEN
           CASE WHEN r.profissional_id_2 IS NOT NULL
-            THEN ((CASE WHEN r.fidelidade_resgate THEN 0 WHEN r.pacote_cliente_id IS NOT NULL THEN COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) ELSE GREATEST(COALESCE(r.preco_custom,m.preco,0),0) END) + (CASE WHEN r.aluguel_id IS NOT NULL AND COALESCE(r.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(r.preco_bebida,0) END) + COALESCE(r.multa_valor,0) + CASE WHEN COALESCE(r.pagamento,'') != 'Acerto' THEN COALESCE(al.valor,0) ELSE 0 END) / (2.0 + COALESCE(cardinality(r.profissionais_extra),0))
-            ELSE  (CASE WHEN r.fidelidade_resgate THEN 0 WHEN r.pacote_cliente_id IS NOT NULL THEN COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) ELSE GREATEST(COALESCE(r.preco_custom,m.preco,0),0) END) + (CASE WHEN r.aluguel_id IS NOT NULL AND COALESCE(r.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(r.preco_bebida,0) END) + COALESCE(r.multa_valor,0) + CASE WHEN COALESCE(r.pagamento,'') != 'Acerto' THEN COALESCE(al.valor,0) ELSE 0 END
+            THEN ((CASE WHEN r.fidelidade_resgate THEN COALESCE(r.preco_custom,0) WHEN r.pacote_cliente_id IS NOT NULL THEN COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) ELSE GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0) END) + (CASE WHEN r.aluguel_id IS NOT NULL AND COALESCE(r.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(r.preco_bebida,0) END) + COALESCE(r.multa_valor,0) + CASE WHEN COALESCE(r.pagamento,'') != 'Acerto' THEN COALESCE(al.valor,0) ELSE 0 END) / (2.0 + COALESCE(cardinality(r.profissionais_extra),0))
+            ELSE  (CASE WHEN r.fidelidade_resgate THEN COALESCE(r.preco_custom,0) WHEN r.pacote_cliente_id IS NOT NULL THEN COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) ELSE GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0) END) + (CASE WHEN r.aluguel_id IS NOT NULL AND COALESCE(r.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(r.preco_bebida,0) END) + COALESCE(r.multa_valor,0) + CASE WHEN COALESCE(r.pagamento,'') != 'Acerto' THEN COALESCE(al.valor,0) ELSE 0 END
           END
         ELSE 0 END), 0)
           + COALESCE(MAX(duo.total_duo),0)                                               AS total,
@@ -1573,14 +1573,14 @@ app.get('/api/dashboard/massagista-diario', requireDashDiario, (req, res) =>
         -- total_massagens_bruto: regular=preço cheio, duo=price/2 → frontend aplica pct% normalmente
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' AND r.massagem_id IS NOT NULL THEN
           CASE WHEN r.profissional_id_2 IS NOT NULL
-            THEN GREATEST(COALESCE(r.preco_custom,m.preco,0),0) / (2.0 + COALESCE(cardinality(r.profissionais_extra),0))
-            ELSE GREATEST(COALESCE(r.preco_custom,m.preco,0),0)
+            THEN GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0) / (2.0 + COALESCE(cardinality(r.profissionais_extra),0))
+            ELSE GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0)
           END
         ELSE 0 END), 0)
           + COALESCE(MAX(duo.total_massagens_duo),0)                                     AS total_massagens_bruto,
         -- pacote: diferença entre preço de tabela (base do repasse) e a cota efetivamente paga
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' AND r.massagem_id IS NOT NULL AND (r.pacote_cliente_id IS NOT NULL OR r.fidelidade_resgate) THEN
-          (GREATEST(COALESCE(r.preco_custom,m.preco,0),0) - (CASE WHEN r.fidelidade_resgate THEN 0 ELSE COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) END)) * (CASE WHEN r.profissional_id_2 IS NOT NULL THEN 1.0/(2.0 + COALESCE(cardinality(r.profissionais_extra),0)) ELSE 1 END)
+          (GREATEST(CASE WHEN r.fidelidade_resgate THEN COALESCE(m.preco,0) ELSE COALESCE(r.preco_custom,m.preco,0) END,0) - (CASE WHEN r.fidelidade_resgate THEN COALESCE(r.preco_custom,0) ELSE COALESCE(pc.valor_pago/NULLIF(pc.qtd_total,0),0) END)) * (CASE WHEN r.profissional_id_2 IS NOT NULL THEN 1.0/(2.0 + COALESCE(cardinality(r.profissionais_extra),0)) ELSE 1 END)
         ELSE 0 END), 0) + COALESCE(MAX(duo.total_pacote_desc_duo),0)                   AS total_pacote_desc,
         COALESCE(SUM(CASE WHEN r.status != 'cancelada' AND r.aluguel_id IS NOT NULL THEN
           CASE WHEN r.profissional_id_2 IS NOT NULL THEN COALESCE(al.valor,0)/(2.0 + COALESCE(cardinality(r.profissionais_extra),0)) ELSE COALESCE(al.valor,0) END
@@ -1606,13 +1606,13 @@ app.get('/api/dashboard/massagista-diario', requireDashDiario, (req, res) =>
                COUNT(CASE WHEN rd.status = 'concluida'  THEN 1 END)                              AS qtd_concluidas,
                -- 2a massagista: total e massagens_bruto = price/2 + aluguel/2 para duo
                COALESCE(SUM(CASE WHEN rd.status != 'cancelada' THEN
-                 ((CASE WHEN rd.fidelidade_resgate THEN 0 WHEN rd.pacote_cliente_id IS NOT NULL THEN COALESCE(pcd.valor_pago/NULLIF(pcd.qtd_total,0),0) ELSE GREATEST(COALESCE(rd.preco_custom, md.preco, 0),0) END) + (CASE WHEN rd.aluguel_id IS NOT NULL AND COALESCE(rd.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(rd.preco_bebida,0) END) + COALESCE(rd.multa_valor,0) + CASE WHEN COALESCE(rd.pagamento,'') != 'Acerto' THEN COALESCE(ald.valor,0) ELSE 0 END) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
+                 ((CASE WHEN rd.fidelidade_resgate THEN COALESCE(rd.preco_custom,0) WHEN rd.pacote_cliente_id IS NOT NULL THEN COALESCE(pcd.valor_pago/NULLIF(pcd.qtd_total,0),0) ELSE GREATEST(CASE WHEN rd.fidelidade_resgate THEN COALESCE(md.preco,0) ELSE COALESCE(rd.preco_custom,md.preco,0) END,0) END) + (CASE WHEN rd.aluguel_id IS NOT NULL AND COALESCE(rd.pagamento,'') = 'Acerto' THEN 0 ELSE COALESCE(rd.preco_bebida,0) END) + COALESCE(rd.multa_valor,0) + CASE WHEN COALESCE(rd.pagamento,'') != 'Acerto' THEN COALESCE(ald.valor,0) ELSE 0 END) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
                ELSE 0 END), 0)                                                                   AS total_duo,
                COALESCE(SUM(CASE WHEN rd.status != 'cancelada' AND rd.massagem_id IS NOT NULL THEN
-                 GREATEST(COALESCE(rd.preco_custom, md.preco, 0),0) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
+                 GREATEST(CASE WHEN rd.fidelidade_resgate THEN COALESCE(md.preco,0) ELSE COALESCE(rd.preco_custom,md.preco,0) END,0) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
                ELSE 0 END), 0)                                                                   AS total_massagens_duo,
                COALESCE(SUM(CASE WHEN rd.status != 'cancelada' AND rd.massagem_id IS NOT NULL AND (rd.pacote_cliente_id IS NOT NULL OR rd.fidelidade_resgate) THEN
-                 (GREATEST(COALESCE(rd.preco_custom, md.preco, 0),0) - (CASE WHEN rd.fidelidade_resgate THEN 0 ELSE COALESCE(pcd.valor_pago/NULLIF(pcd.qtd_total,0),0) END)) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
+                 (GREATEST(CASE WHEN rd.fidelidade_resgate THEN COALESCE(md.preco,0) ELSE COALESCE(rd.preco_custom,md.preco,0) END,0) - (CASE WHEN rd.fidelidade_resgate THEN COALESCE(rd.preco_custom,0) ELSE COALESCE(pcd.valor_pago/NULLIF(pcd.qtd_total,0),0) END)) / (2.0 + COALESCE(cardinality(rd.profissionais_extra),0))
                ELSE 0 END), 0)                                                                   AS total_pacote_desc_duo,
                COALESCE(SUM(CASE WHEN rd.status!='cancelada' AND rd.aluguel_id IS NOT NULL THEN COALESCE(ald.valor,0)/(2.0 + COALESCE(cardinality(rd.profissionais_extra),0)) ELSE 0 END),0) AS total_alugueis_duo,
                COALESCE(SUM(CASE WHEN rd.status!='cancelada' AND rd.aluguel_id IS NOT NULL AND rd.pagamento='Acerto' THEN (COALESCE(ald.valor,0) + COALESCE(rd.preco_bebida,0))/(2.0 + COALESCE(cardinality(rd.profissionais_extra),0)) ELSE 0 END),0) AS total_alugueis_acerto_duo
@@ -2354,7 +2354,7 @@ app.get('/api/despesas/fluxo-caixa', requireAuth, (req, res) =>
              CASE
                WHEN r.aluguel_id IS NOT NULL AND r.pagamento='Acerto' THEN 0
                WHEN r.pagamento IS NOT NULL AND r.pagamento ~ '^[0-9]' THEN r.pagamento::numeric
-               ELSE (CASE WHEN r.pacote_cliente_id IS NOT NULL OR r.fidelidade_resgate THEN 0 ELSE COALESCE(m.preco, 0) END)
+               ELSE (CASE WHEN r.fidelidade_resgate THEN GREATEST(COALESCE(r.preco_custom, 0), 0) WHEN r.pacote_cliente_id IS NOT NULL THEN 0 ELSE COALESCE(m.preco, 0) END)
                   + COALESCE(r.preco_bebida, 0)
                   + COALESCE(r.multa_valor, 0)
                   + COALESCE(al.valor, 0)
@@ -2490,7 +2490,8 @@ app.get('/api/fluxo-dia', requireAuth, (req, res) =>
       let repasse = 0;
       if (r.pacote_cliente_id || r.fidelidade_resgate) {
         // Sessão de pacote: massagem já paga na venda do pacote; repasse sobre preço de tabela
-        total = parseFloat(r.preco_bebida || 0) + parseFloat(r.multa_valor || 0);
+        total = parseFloat(r.preco_bebida || 0) + parseFloat(r.multa_valor || 0)
+              + (r.fidelidade_resgate ? Math.max(0, parseFloat(r.preco_custom || 0)) : 0); // excedente pago pelo cliente
         if (r.status !== 'cancelada') repasse = Math.round(parseFloat(r.massagem_preco || 0) * pctProf * 100) / 100;
       } else if (r.status !== 'cancelada') {
         if (r.aluguel_valor && !r.massagem_preco && !r.preco_custom) {
@@ -2572,7 +2573,10 @@ const FID_TEL_KEY = col => `right(regexp_replace(COALESCE(${col},''),'[^0-9]',''
 const hojeSP = () => new Date(Date.now() - 3*3600*1000).toISOString().split('T')[0];
 async function fidConfig(cid) {
   const c = await qOne('SELECT * FROM fidelidade_config WHERE clinica_id=$1', [cid]);
-  return { ativo: c ? !!c.ativo : false, meta: c?.meta || 10 };
+  if (c) return { ativo: !!c.ativo, meta: c.meta || 10 };
+  // nunca configurado: considera ativo se a clínica já tem cartões cadastrados
+  const tem = await qOne('SELECT 1 AS ok FROM fidelidade_clientes WHERE clinica_id=$1 LIMIT 1', [cid]);
+  return { ativo: !!tem, meta: 10 };
 }
 const FID_CLIENTE_SELECT = `
   SELECT fc.*,
