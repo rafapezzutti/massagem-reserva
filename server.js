@@ -2562,12 +2562,20 @@ app.get('/api/fluxo-dia', requireAuth, (req, res) =>
 // CARTÃO FIDELIDADE — cadastro por TELEFONE + carimbos lançados manualmente (+1)
 // A cada N carimbos, 1 massagem grátis (resgatada na reserva)
 // ═══════════════════════════════════════════════════════════════════════════════
-// telefone: só dígitos, sem 55, DDD + número (10 ou 11 dígitos)
+// telefone: Brasil = só dígitos, sem 55, DDD + número (10 ou 11 dígitos)
+//           estrangeiro = "+" + código do país + número (até 15 dígitos), ex.: +14155551234
 function fidTel(tel) {
-  let d = String(tel || '').replace(/\D/g, '');
+  const raw = String(tel || '').trim();
+  let d = raw.replace(/\D/g, '');
+  if ((raw.startsWith('+') || raw.startsWith('00')) && !/^(00)?55/.test(d)) {
+    if (raw.startsWith('00')) d = d.slice(2);
+    return '+' + d.slice(0, 15);
+  }
+  if (raw.startsWith('00')) d = d.slice(2);
   if (d.length > 11 && d.startsWith('55')) d = d.slice(2);
   return d.slice(0, 11);
 }
+const fidTelOk = t => t.startsWith('+') ? t.length >= 9 : t.length >= 10;
 const fidTelKey = tel => { const d = fidTel(tel); return d.length >= 8 ? d.slice(-8) : null; }; // tolera 9º dígito
 const FID_TEL_KEY = col => `right(regexp_replace(COALESCE(${col},''),'[^0-9]','','g'), 8)`;
 const hojeSP = () => new Date(Date.now() - 3*3600*1000).toISOString().split('T')[0];
@@ -2611,7 +2619,7 @@ async function validarResgateFidelidade(cid, body, massagemId, reservaId, status
 }
 function lerFidCliente(b) {
   const telefone = fidTel(b.telefone);
-  if (telefone.length < 10) throw new Error('Informe o telefone com DDD (ex.: 11 - 999991234)');
+  if (!fidTelOk(telefone)) throw new Error('Informe o telefone com DDD (ex.: 11 - 999991234) ou, se estrangeiro, com + e o código do país (ex.: +1 4155551234)');
   return { telefone, nome: (b.nome || '').trim() || null };
 }
 
